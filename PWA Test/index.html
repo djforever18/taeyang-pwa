@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>대천상사 PWA - 재고 관리 시스템</title>
+    
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" href="icons/icon-192x192.png">
+    <meta name="theme-color" content="#004a99">
+
+    <style>
+        body { font-family: 'Noto Sans KR', sans-serif; text-align: center; padding: 20px; max-width: 600px; margin: 0 auto; }
+        .input-panel { background: #f0f8ff; padding: 20px; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); margin-bottom: 20px; }
+        input { padding: 10px; margin: 5px; width: 80%; border: 1px solid #ccc; border-radius: 5px; }
+        
+        button { padding: 10px 20px; margin: 5px; cursor: pointer; border-radius: 5px; border: none; color: white; font-weight: bold; font-size: 14px; }
+        .btn-save { background-color: #004a99; }
+        .btn-excel { background-color: #28a745; }
+        .btn-install { background-color: #ff9800; display: none; }
+        
+        .list-item { border-bottom: 1px solid #eee; padding: 15px; text-align: left; display: flex; justify-content: space-between; }
+        .date { font-size: 0.8em; color: #888; }
+    </style>
+</head>
+<body>
+    <h1>📦 대천상사 재고 관리</h1>
+    
+    <button id="installBtn" class="btn-install">⬇️ 앱 설치하기</button>
+
+    <div class="input-panel">
+        <h3>재고 등록</h3>
+        <input type="text" id="itemName" placeholder="품목 이름 (예: 볼펜)">
+        <input type="number" id="itemQty" placeholder="수량">
+        <br>
+        <button onclick="saveToDB()" class="btn-save">💾 저장 및 동기화</button>
+        <button onclick="exportToCSV()" class="btn-excel">📊 엑셀 다운로드</button>
+    </div>
+
+    <div id="inventoryList"></div>
+
+    <script>
+        // --- 1. 서비스 워커 등록 ---
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('sw.js')
+                    .then(reg => console.log('서비스 워커 v7 등록 완료'))
+                    .catch(err => console.log('등록 실패', err));
+            });
+        }
+
+        // --- 2. IndexedDB 초기화 ---
+        let db;
+        const request = indexedDB.open('DaecheonDB', 1);
+
+        request.onupgradeneeded = (e) => {
+            db = e.target.result;
+            db.createObjectStore('inventory', { keyPath: 'id', autoIncrement: true });
+        };
+
+        request.onsuccess = (e) => {
+            db = e.target.result;
+            displayData(); // 앱 시작 시 목록 표시
+        };
+
+        // --- 3. [핵심] 데이터 저장 + 백그라운드 동기화 요청 ---
+        async function saveToDB() {
+            const name = document.getElementById('itemName').value;
+            const qty = document.getElementById('itemQty').value;
+
+            if (!name || !qty) return alert('품목과 수량을 입력해주세요.');
+
+            const transaction = db.transaction(['inventory'], 'readwrite');
+            const store = transaction.objectStore('inventory');
+            
+            // DB에 저장
+            store.add({ 
+                name, 
+                qty, 
+                date: new Date().toLocaleString() 
+            });
+
+            transaction.oncomplete = async () => {
+                alert('저장되었습니다! (인터넷 연결 시 자동 전송됩니다)');
+                displayData(); // 목록 갱신
+                
+                // 입력창 비우기
+                document.getElementById('itemName').value = '';
+                document.getElementById('itemQty').value = '';
+
+                // ★ [12장 핵심] 백그라운드 동기화 요청 ★
+                await requestSync();
+            };
+        }
+
+        // --- 4. 동기화 요청 함수 (sw.js에게 신호를 보냄) ---
+        async function requestSync() {
+            if ('serviceWorker' in navigator && 'SyncManager' in window) {
+                try {
+                    const swRegistration = await navigator.serviceWorker.ready;
+                    // 'send-inventory'라는 태그로 동기화 작업을 등록
+                    await swRegistration.sync.register('send-inventory');
+                    console.log('백그라운드 동기화 예약됨: send-inventory');
+                } catch (err) {
+                    console.log('동기화 등록 실패:', err);
+                }
+            } else {
+                console.log('이 브라우저는 백그라운드 동기화를 지원하지 않습니다.');
+            }
+        }
+
+        // --- 5. 데이터 목록 표시 함수 ---
+        function displayData() {
+            const list = document.getElementById('inventoryList');
+            list.innerHTML = ''; // 초기화
+            
+            const objectStore = db.transaction('inventory').objectStore('inventory');
+            objectStore.openCursor().onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    const div = document.createElement('div');
+                    div.className = 'list-item';
+                    div.innerHTML = `
+                        <div>
+                            <strong>${cursor.value.name}</strong>
+                            <div class="date">${cursor.value.date}</div>
+                        </div>
+                        <div>${cursor.value.qty}개</div>
+                    `;
+                    list.appendChild(div);
+                    cursor.continue();
+                }
+            };
+        }
+
+        // --- 6. [보너스] 엑셀 다운로드 함수 ---
+        function exportToCSV() {
+            const transaction = db.transaction(['inventory'], 'readonly');
+            const store = transaction.objectStore('inventory');
+            const getAllRequest = store.getAll();
+
+            getAllRequest.onsuccess = () => {
+                const data = getAllRequest.result;
+                if (data.length === 0) return alert('다운로드할 데이터가 없습니다.');
+
+                let csvContent = "품목명,수량,등록일시\n";
+                data.forEach(item => {
+                    const row = [item.name, item.qty, item.date].join(",");
+                    csvContent += row + "\n";
+                });
+
+                const blob = new Blob(["\uFEFF" + csvContent], { type: "text/csv;charset=utf-8;" });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.setAttribute("href", url);
+                link.setAttribute("download", "대천상사_재고목록.csv");
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            };
+        }
+
+        // --- 7. 설치 버튼 로직 ---
+        let deferredPrompt;
+        window.addEventListener('beforeinstallprompt', (e) => {
+            e.preventDefault();
+            deferredPrompt = e;
+            document.getElementById('installBtn').style.display = 'inline-block';
+        });
+        document.getElementById('installBtn').onclick = () => {
+            deferredPrompt.prompt();
+            deferredPrompt = null;
+        };
+    </script>
+</body>
+</html>
